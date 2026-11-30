@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 企业微信主题
 // @namespace    https://bss.nga.cn/
-// @version      1.11.6
+// @version      1.12.0
 // @description  将 NGA 论坛改造成企业微信 5.x 桌面端风格：会话式列表、聊天气泡阅读、版块树抽屉、账号收藏同步、阅读进度续读、浅色/深色/跟随系统。支持随时切回原站。
 // @author       WorkBuddy
 // @match        *://bss.nga.cn/*
@@ -20,7 +20,7 @@
 
   if (window.top !== window.self) return;
 
-  const VERSION = "1.11.6";
+  const VERSION = "1.12.0";
   const APP_ID = "nga-wecom-root";
   const STYLE_ID = "nga-wecom-style";
   const FAVICON_ID = "nga-wecom-favicon";
@@ -646,9 +646,14 @@
     .ngaw-list-title-row .ngaw-icon-btn { width: 26px; height: 26px; }
     .ngaw-list-tabs { display: flex; min-width: 0; align-items: center; gap: 4px; }
     .ngaw-chip { height: 24px; flex: 0 0 auto; padding: 0 8px; color: var(--ngaw-text-soft); background: transparent; border: none; border-radius: 5px; font-family: inherit; font-size: 12px; white-space: nowrap; cursor: pointer; transition: color .12s ease, background .12s ease; }
+    .ngaw-chip[hidden] { display: none; }
+    #nga-wecom-root h1.is-search { display: flex; align-items: center; gap: 5px; }
+    #nga-wecom-root h1.is-search svg { flex: 0 0 auto; color: var(--ngaw-faint); }
+    #nga-wecom-root h1.is-search span { overflow: hidden; text-overflow: ellipsis; }
     .ngaw-chip:hover { color: var(--ngaw-text); background: var(--ngaw-hover); }
     .ngaw-chip.is-active { color: var(--ngaw-accent); background: var(--ngaw-accent-soft); font-weight: 600; }
     .ngaw-list-count { display: none; }
+    .ngaw-list-count.is-visible { display: inline; margin-left: auto; overflow: hidden; color: var(--ngaw-faint); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
     .ngaw-list-heading > p { overflow: hidden; margin: 2px 0 0 2px; color: var(--ngaw-muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
     .ngaw-search-row { display: flex; align-items: center; gap: 6px; }
     .ngaw-search-add { display: inline-flex; width: 31px; height: 31px; flex: 0 0 auto; align-items: center; justify-content: center; color: var(--ngaw-text-soft); background: var(--ngaw-panel); border: 1px solid var(--ngaw-line); border-radius: 6px; cursor: pointer; transition: color .12s ease, background .12s ease; }
@@ -1256,6 +1261,8 @@
     threadError: "",
     listQuery: "",
     listTab: "all",
+    searchTerm: "",
+    searchTotal: 0,
     boardQuery: "",
     onlyOp: false,
     boardOpen: false,
@@ -1916,6 +1923,18 @@
     }
 
     if (/\/thread\.php$/i.test(path)) {
+      // ?key= 是 NGA 原站的搜索页，key 必须是 UTF-8 编码（GBK 会被服务端当成乱码，返回一堆无关老帖）
+      const searchKey = normalizeKeyword(url.searchParams.get("key"));
+      if (searchKey) {
+        return {
+          kind: "search",
+          q: searchKey,
+          content: url.searchParams.get("content") || "4",
+          fid: url.searchParams.get("fid") || "",
+          page: toPositiveInt(url.searchParams.get("page"), 1),
+          url: url.href
+        };
+      }
       const fid = url.searchParams.get("fid");
       if (fid === null || fid === "") return { kind: "other", url: url.href };
       return {
@@ -1972,11 +1991,36 @@
       if (route.page > 1) url.searchParams.set("page", String(route.page));
       return url.href;
     }
+    if (route.kind === "search") {
+      const url = new URL("/thread.php", origin);
+      // searchParams.set 内部按 UTF-8 编码，正好是 NGA 搜索要的形式
+      url.searchParams.set("key", route.q || "");
+      url.searchParams.set("content", route.content || "4");
+      if (route.fid) url.searchParams.set("fid", String(route.fid));
+      if (route.page > 1) url.searchParams.set("page", String(route.page));
+      return url.href;
+    }
     return new URL("/", origin).href;
   }
 
   function threadUrl(tid, page = 1, pid = "") {
     return buildRouteUrl({ kind: "thread", tid: String(tid), page, pid: pid || "" });
+  }
+
+  function normalizeKeyword(value) {
+    // cleanText 超长会补「…」，搜索词不能带这种东西
+    return String(value ?? "").replace(/[\u00a0\t\r\n]+/g, " ").trim().slice(0, 60);
+  }
+
+  function searchTitle(keyword) {
+    const word = normalizeKeyword(keyword);
+    return word ? `搜索：${word}` : "搜索";
+  }
+
+  function searchRoute(keyword, { page = 1, fid = "" } = {}) {
+    const q = normalizeKeyword(keyword);
+    if (!q) return null;
+    return { kind: "search", q, content: "4", fid: fid ? String(fid) : "", page: Math.max(1, Number(page) || 1) };
   }
 
   function forumUrl(fid, page = 1, ff = "") {
@@ -2141,6 +2185,13 @@
     if (!doc?.body) return "";
     const title = cleanText(doc.title, 120);
     const body = visibleText(doc, 1400);
+    // 搜索相关的两种限制，文案和「版块关闭」不一样，得先拦
+    if (/方可使用搜索|搜索.{0,6}威望/.test(body)) {
+      return "NGA 搜索只对注册用户开放，且要求威望大于 0，请先登录符合条件的账号。";
+    }
+    if (/搜索.{0,6}(?:间隔|频繁|太快)|两次搜索/.test(body)) {
+      return "搜索太频繁了，NGA 要求两次搜索之间隔一会儿，稍等十几秒再试。";
+    }
     if (/版面关闭/.test(title) || /版面关闭/.test(body) || /ERROR\s*:\s*2048/i.test(body)) {
       return "该版块在网页端已关闭，NGA 只让在 APP 内查看。";
     }
@@ -2163,6 +2214,20 @@
     return cleanText(doc?.title || "", 160).replace(/\s*[-|_]\s*NGA玩家社区.*$/i, "").replace(/\s*NGA玩家社区.*$/i, "").trim();
   }
 
+  function searchMetaFromDocument(doc) {
+    const raw = doc?.documentElement?.innerHTML || doc?.body?.innerHTML || "";
+    const hit = raw.match(/__PAGE\s*=\s*\{([^}]*)\}/);
+    if (!hit) return { total: 0, maxPage: 1, perPage: 0 };
+    const pick = (key) => {
+      const m = hit[1].match(new RegExp(`(?:^|,)\\s*${key}\\s*:\\s*(\\d+)`));
+      return m ? Number(m[1]) : 0;
+    };
+    const total = pick(1);
+    const perPage = pick(3);
+    const maxPage = total && perPage ? Math.min(10000, Math.ceil(total / perPage)) : 1;
+    return { total, maxPage, perPage };
+  }
+
   function parseMaxPage(doc, route) {
     let max = route?.page || 1;
     if (!doc) return max;
@@ -2178,8 +2243,14 @@
       }
       if (route?.kind === "thread" && url.searchParams.get("tid") !== String(route.tid)) continue;
       if (route?.kind === "forum" && url.searchParams.get("fid") !== String(route.fid)) continue;
+      if (route?.kind === "search" && (url.searchParams.get("key") || "") !== (route.q || "")) continue;
       const page = Number.parseInt(url.searchParams.get("page") || "", 10);
       if (Number.isFinite(page) && page > max) max = page;
+    }
+    // 搜索页内联一段 __PAGE = {0:'url',1:总命中数,2:当前页,3:每页条数}
+    if (route?.kind === "search") {
+      const pages = searchMetaFromDocument(doc).maxPage;
+      if (pages > max) max = pages;
     }
     return Math.min(max, 10000);
   }
@@ -2360,6 +2431,7 @@
 
     let maxPage = parseMaxPage(doc, route);
     if (threads.length >= 18 && maxPage <= route.page) maxPage = route.page + 1;
+    const searchMeta = route?.kind === "search" ? searchMetaFromDocument(doc) : { total: 0, maxPage: 1 };
     let wall = !threads.length ? detectWall(doc) : "";
     if (wall && forum.name) wall = wall.replace(/^该版块/, `「${forum.name}」`);
     if (threads.length) markBoardClosed(route?.fid, false);
@@ -2368,6 +2440,7 @@
       forum,
       threads: threads.slice(0, 120),
       maxPage,
+      total: searchMeta.total,
       error: threads.length ? "" : (wall || "未从当前页面读取到主题列表。")
     };
   }
@@ -4404,14 +4477,29 @@
       favorites: "我的收藏",
       history: "浏览历史"
     };
-    if (state.view === "forum") {
+    const isSearch = state.view === "forum" && state.route?.kind === "search";
+    if (state.view === "forum" && isSearch) {
+      const word = state.route?.q || state.searchTerm || "";
+      title.innerHTML = `${icon("search", 13)}<span>${escapeHtml(cleanText(word, 32) || "搜索")}</span>`;
+      title.classList.add("is-search");
+    } else if (state.view === "forum") {
+      title.classList.remove("is-search");
       title.innerHTML = boardNameHtml(labels.forum, state.forum?.fid || state.route?.fid || "", 12);
     } else {
+      title.classList.remove("is-search");
       title.textContent = labels[state.view] || "讨论";
     }
     let subtitle = "正在加载…";
     if (state.view === "forum") {
-      if (state.listTab === "pinned") {
+      if (isSearch) {
+        if (state.loadingList && !state.threads.length) subtitle = "正在搜索…";
+        else if (state.listError && !state.threads.length) subtitle = state.listError;
+        else {
+          // __PAGE 里的命中数偶尔比当前页行数还小（NGA 把相关推荐算进列表了），取大值避免自相矛盾
+          const total = Math.max(Number(state.searchTotal) || 0, state.threads.length);
+          subtitle = `共 ${total} 条${state.maxListPage > 1 ? ` · 第 ${state.route?.page || 1} / ${state.maxListPage} 页` : ""}`;
+        }
+      } else if (state.listTab === "pinned") {
         subtitle = `${pinnedThreads().length} 个置顶 · 本机保存`;
       } else if (state.loadingList && !state.threads.length) subtitle = "正在读取主题";
       else if (state.listError && !state.threads.length) subtitle = state.listError;
@@ -4424,12 +4512,23 @@
       subtitle = `${state.history.length} 条阅读记录`;
     }
     sub.textContent = subtitle;
+    sub.classList.toggle("is-visible", isSearch);
     const activeTab = state.listTab === "pinned" ? "pinned" : "all";
     root.querySelectorAll("[data-list-tab]").forEach((button) => {
       button.classList.toggle("is-active", button.dataset.listTab === activeTab);
+      // 搜索结果不按版块归类，置顶 tab 没有意义
+      button.hidden = isSearch && button.dataset.listTab === "pinned";
     });
     if (filter) {
-      filter.placeholder = state.view === "forum" ? "筛选当前主题" : state.view === "favorites" ? "筛选收藏" : state.view === "history" ? "筛选历史" : "筛选版块";
+      filter.placeholder = isSearch
+        ? "再搜一个关键词，回车确认"
+        : state.view === "forum"
+          ? "搜索全站帖子，回车确认"
+          : state.view === "favorites"
+            ? "筛选收藏"
+            : state.view === "history"
+              ? "筛选历史"
+              : "筛选版块";
     }
   }
 
@@ -4502,13 +4601,15 @@
     if (state.loadingList && !filtered.length) {
       container.innerHTML = listSkeleton();
     } else if (state.listError && !filtered.length) {
-      container.innerHTML = listErrorCard(state.listError);
+      container.innerHTML = state.route?.kind === "search" ? searchErrorCard(state.listError, state.route.q) : listErrorCard(state.listError);
     } else if (!filtered.length) {
-      container.innerHTML = query
-        ? emptyList("没有匹配的主题", "换个关键词试试。")
-        : tab === "pinned"
-          ? emptyList("这个版块还没有置顶的帖子", "在帖子顶部或列表行右侧点图钉，就会固定到这里，换页也还在。")
-          : emptyList("这里还没有主题", "换个版块或点刷新重试。");
+      container.innerHTML = state.route?.kind === "search"
+        ? emptyList("没有找到相关帖子", `「${cleanText(state.route.q, 24)}」在 NGA 搜不到结果。换个词试试，或检查是否已登录（搜索需要注册账号且威望 > 0）。`)
+        : query
+          ? searchHintCard(state.listQuery)
+          : tab === "pinned"
+            ? emptyList("这个版块还没有置顶的帖子", "在帖子顶部或列表行右侧点图钉，就会固定到这里，换页也还在。")
+            : emptyList("这里还没有主题", "换个版块或点刷新重试。");
     } else {
       container.innerHTML = filtered.map((thread) => renderThreadRow(thread)).join("");
       hydrateThreadAvatars(filtered);
@@ -4516,7 +4617,7 @@
 
     if (pager) {
       pager.innerHTML = state.view === "forum" && !state.loadingList && tab !== "pinned"
-        ? pagerHtml(state.route?.page || 1, state.maxListPage, "forum-page")
+        ? pagerHtml(state.route?.page || 1, state.maxListPage, state.route?.kind === "search" ? "search-page" : "forum-page")
         : "";
     }
     container.scrollTop = resetScroll ? 0 : previousScroll;
@@ -4683,6 +4784,41 @@
     `;
   }
 
+  function searchErrorCard(message, keyword) {
+    const needsLogin = /登录|权限|威望|访客|注册/.test(message || "");
+    const tooFast = /频繁|间隔|稍后|太快|冷却/.test(message || "");
+    const title = needsLogin ? "需要登录才能搜索" : tooFast ? "搜索太频繁" : "搜索失败";
+    const hint = needsLogin
+      ? "NGA 站内搜索只对注册账号开放，且要求威望大于 0。"
+      : tooFast
+        ? "NGA 两次搜索之间有冷却间隔，等十几秒再试。"
+        : "换个关键词，或稍后重试。";
+    return `
+      <div class="ngaw-list-error">
+        ${icon("info", 20)}
+        <strong>${escapeHtml(title)}</strong>
+        <p>${escapeHtml(message || hint)}</p>
+        <div class="ngaw-list-error-actions">
+          ${keyword ? `<button class="ngaw-soft-btn" type="button" data-action="retry-search">重试</button>` : ""}
+          ${needsLogin ? `<button class="ngaw-soft-btn" type="button" data-action="open-native">去 NGA 登录</button>` : ""}
+        </div>
+      </div>
+    `;
+  }
+
+  /* 本地过滤没命中时，把「去 NGA 全站搜索」这条出路摆在最显眼处 */
+  function searchHintCard(keyword) {
+    const word = normalizeKeyword(keyword).slice(0, 30);
+    return `
+      <div class="ngaw-list-empty">
+        <div class="ngaw-empty-icon">${icon("search", 22)}</div>
+        <strong>当前列表没有匹配的主题</strong>
+        <p>这里只筛了已加载的几十条，NGA 全站可能还有。</p>
+        <button class="ngaw-soft-btn" type="button" data-action="search-keyword" data-keyword="${escapeAttr(word)}">用 NGA 搜索「${escapeHtml(word)}」</button>
+      </div>
+    `;
+  }
+
   function emptyList(title, description = "") {
     return `
       <div class="ngaw-list-empty">
@@ -4719,9 +4855,11 @@
         ? "从左侧继续上次阅读"
         : state.view === "favorites"
           ? "点击左侧收藏的版块进入"
-          : state.forum?.fid
-            ? "选择左侧帖子开始阅读"
-            : "选择一个版块开始阅读";
+          : state.route?.kind === "search"
+            ? "左侧是搜索结果，点一条开始阅读"
+            : state.forum?.fid
+              ? "选择左侧帖子开始阅读"
+              : "选择一个版块开始阅读";
     if (badge) {
       const postCount = state.thread?.posts?.length || 0;
       const broken = Boolean(state.threadError) || Boolean(state.thread?.error);
@@ -4757,7 +4895,8 @@
       }
     }
     const composer = qs("#ngaw-composer");
-    if (composer) composer.hidden = unavailable;
+    // 没有打开的帖子（版块列表 / 搜索结果）时不显示回复框
+    if (composer) composer.hidden = unavailable || !hasThread;
     updateDocumentBrand();
   }
 
@@ -5237,6 +5376,45 @@
       return;
     }
 
+    if (route.kind === "search") {
+      state.view = "forum";
+      state.thread = null;
+      state.posts = [];
+      state.loadingList = true;
+      state.loadingThread = false;
+      state.mobileChat = false;
+      state.listTab = "all";
+      state.searchTerm = route.q || "";
+      state.forum = { fid: route.fid || "", name: searchTitle(route.q), ff: "", description: "" };
+      renderAll({ resetListScroll: true });
+      try {
+        const doc = initialDoc || await fetchDocument(buildRouteUrl(route), { signal: listAbort.signal, force });
+        if (seq !== state.seq) return;
+        const parsed = parseForum(doc, route);
+        state.forum = { fid: route.fid || "", name: searchTitle(route.q), ff: "", description: "" };
+        state.threads = parsed.threads;
+        state.maxListPage = parsed.maxPage;
+        state.searchTotal = Number(parsed.total) || 0;
+        // parseForum 的兜底文案是给版块用的，搜索无结果时直接交给空状态卡片
+        state.listError = parsed.threads.length ? "" : (/搜索|登录|权限|威望|访客|频繁|间隔/.test(parsed.error || "") ? parsed.error : "");
+        state.loadingList = false;
+        renderAll({ resetListScroll: true });
+      } catch (error) {
+        if (seq !== state.seq || error?.name === "AbortError") return;
+        state.loadingList = false;
+        const message = friendlyError(error);
+        // NGA 对「一条都没命中」的搜索直接回 410，这不是故障
+        state.listError = /HTTP 410/.test(message) ? "" : message;
+        if (!state.listError) {
+          state.threads = [];
+          state.maxListPage = 1;
+          state.searchTotal = 0;
+        }
+        renderAll();
+      }
+      return;
+    }
+
     if (route.kind === "thread") {
       state.view = "forum";
       state.loadingThread = true;
@@ -5339,7 +5517,7 @@
     const pinned = route.kind === "thread" ? { ...route, pageExplicit: true } : route;
     if (route.kind === "thread") {
       openRoute(pinned, { push: false, force });
-    } else if (route.kind === "forum") {
+    } else if (route.kind === "forum" || route.kind === "search") {
       openRoute(pinned, { push: false, force });
     } else {
       state.view = "boards";
@@ -5347,8 +5525,25 @@
     }
   }
 
+  function runSearch(keyword, { fid = "" } = {}) {
+    const route = searchRoute(keyword, { fid });
+    if (!route) return false;
+    // 交给原站搜索前先清掉本地过滤词，否则结果会被二次筛掉
+    state.listQuery = "";
+    const filter = qs("#ngaw-list-filter");
+    if (filter) filter.value = "";
+    openRoute(route, { push: true });
+    return true;
+  }
+
   function goPage(kind, page) {
     const target = Math.max(1, Number(page) || 1);
+    if (kind === "search-page") {
+      const q = state.route?.kind === "search" ? state.route.q : state.searchTerm;
+      if (!q) return;
+      openRoute({ ...searchRoute(q, { page: target, fid: state.route?.fid || "" }) }, { push: true });
+      return;
+    }
     if (kind === "forum-page") {
       const fid = state.forum?.fid || state.route?.fid;
       if (!fid) return;
@@ -5458,7 +5653,8 @@
           "send-reply", "quote-post", "clear-quote",
           "toggle-smiley", "toggle-image", "insert-image", "wrap-whiteout",
           "toggle-post-preview", "close-editor-pop", "pick-attach",
-          "toggle-thread-menu", "copy-title-link", "jump-last-read", "clear-read"
+          "toggle-thread-menu", "copy-title-link", "jump-last-read", "clear-read",
+          "retry-search", "search-keyword"
         ]);
         if (handled.has(action)) {
           event.preventDefault();
@@ -5532,6 +5728,16 @@
               break;
             case "retry":
               reloadCurrent({ force: true });
+              break;
+            case "search-keyword":
+              runSearch(actionNode.dataset.keyword || state.listQuery || "");
+              break;
+            case "retry-search":
+              if (state.route?.kind === "search") {
+                openRoute({ ...state.route }, { push: false, force: true });
+              } else if (state.searchTerm) {
+                runSearch(state.searchTerm);
+              }
               break;
             case "open-native":
               openNative();
@@ -5792,6 +5998,18 @@
     });
 
     root.addEventListener("keydown", (event) => {
+      if (event.target.id === "ngaw-list-filter") {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          const word = normalizeKeyword(event.target.value);
+          if (word) runSearch(word);
+        } else if (event.key === "Escape") {
+          event.target.value = "";
+          state.listQuery = "";
+          renderList();
+        }
+        return;
+      }
       if (event.target.id === "ngaw-image-url") {
         if (event.key === "Enter") {
           event.preventDefault();
@@ -5986,6 +6204,8 @@
       collectBoards(document);
       let initialForum = null;
       let initialThread = null;
+      // 搜索页的 document 已被 NGA 自己的脚本改写过（__PAGE 被消费掉），拿不到准确页数，
+      // 所以这里不复用首屏 DOM，交给 openRoute 重新拉一次原始 HTML。
       if (route.kind === "forum") initialForum = parseForum(document, route);
       if (route.kind === "thread" && !refetch) initialThread = threadFromDocument(document, route);
 
@@ -6008,10 +6228,18 @@
       if (initialForum) {
         state.route = route;
         state.view = "forum";
-        state.forum = initialForum.forum;
+        if (route.kind === "search") {
+          state.searchTerm = route.q || "";
+          state.listTab = "all";
+          state.forum = { fid: route.fid || "", name: searchTitle(route.q), ff: "", description: "" };
+          state.listError = initialForum.threads.length ? "" : (/登录|权限|威望|访客|频繁|间隔/.test(initialForum.error || "") ? initialForum.error : "");
+        } else {
+          state.forum = initialForum.forum;
+          state.listError = initialForum.error || "";
+        }
         state.threads = initialForum.threads;
         state.maxListPage = initialForum.maxPage;
-        state.listError = initialForum.error || "";
+        state.searchTotal = Number(initialForum.total) || 0;
         state.loadingList = false;
         state.thread = null;
         state.posts = [];
@@ -6048,6 +6276,16 @@
           ff: route.ff || "",
           description: ""
         };
+      } else if (route.kind === "search") {
+        state.route = route;
+        state.view = "forum";
+        state.thread = null;
+        state.posts = [];
+        state.searchTerm = route.q || "";
+        state.listTab = "all";
+        state.searchTotal = 0;
+        state.forum = { fid: route.fid || "", name: searchTitle(route.q), ff: "", description: "" };
+        state.loadingList = true;
       } else {
         state.route = route;
         state.view = "boards";
@@ -6060,7 +6298,7 @@
       renderAll({ resetListScroll: true });
       renderChrome();
 
-      if (refetch) {
+      if (refetch || route.kind === "search") {
         try {
           history.replaceState({ ngaw: true }, "", buildRouteUrl(route));
         } catch {
