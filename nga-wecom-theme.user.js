@@ -7,6 +7,8 @@
 // @match        *://bss.nga.cn/*
 // @match        *://bbs.nga.cn/*
 // @icon         https://bbs.nga.cn/favicon.ico
+// @homepageURL  https://github.com/otones/nga-wecom-theme
+// @supportURL   https://github.com/otones/nga-wecom-theme/issues
 // @grant        none
 // @run-at       document-start
 // @noframes
